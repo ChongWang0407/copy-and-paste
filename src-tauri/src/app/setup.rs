@@ -573,25 +573,25 @@ pub fn handle_global_shortcut(
     shortcut: &tauri_plugin_global_shortcut::Shortcut,
     state: tauri_plugin_global_shortcut::ShortcutState,
 ) {
-    use tauri_plugin_global_shortcut::Shortcut;
+    use crate::app::commands::hotkey_cmd::parse_shortcut;
     use tauri_plugin_global_shortcut::ShortcutState;
     let settings = app.state::<SettingsState>();
 
     if state == ShortcutState::Pressed {
-        if let Ok(main_s) = {
+        if let Some(main_s) = {
             let val = settings.main_hotkey.lock().unwrap().clone();
-            val.replace("Win", "Super").parse::<Shortcut>()
+            parse_shortcut(&val)
         } {
             if shortcut == &main_s {
-                toggle_window(app);
+                if !crate::app::commands::receive_test_hotkey(app) { toggle_window(app); }
                 return;
             }
         }
 
     } else if state == ShortcutState::Released {
-        if let Ok(seq_s) = {
+        if let Some(seq_s) = {
             let val = settings.sequential_paste_hotkey.lock().unwrap().clone();
-            val.replace("Win", "Super").parse::<Shortcut>()
+            parse_shortcut(&val)
         } {
             if shortcut == &seq_s {
                 if settings.sequential_mode.load(Ordering::Relaxed) {
