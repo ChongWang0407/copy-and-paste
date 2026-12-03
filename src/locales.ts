@@ -63,12 +63,16 @@ const zh = {
   favorites_empty_hint_image: "在图片记录上右键「添加为常用图」",
   pinned_esc_hint: "已固定，按 ESC 退出",
 
+  paste_dispatch_failed: "未能发送粘贴快捷键，已保留记录。",
+
   // Edit
   edit_title: "编辑",
   edit_save_and_paste: "保存并粘贴",
   edit_save: "保存",
   edit_save_as: "另存",
   edit_saved_as: "已另存为新记录",
+  edit_load_failed: "无法读取全文，当前显示预览。",
+  edit_retry: "重新读取",
 
   // Translate
   translate: "翻译",
@@ -152,6 +156,8 @@ const zh = {
   wake_hotkey: "唤醒快捷键",
   hotkey_click_hint: "点击右侧区域开始录制",
   hotkey_recording_esc: "按下快捷键，Esc 取消，Delete 清除",
+  batch_clipboard_changed: "剪贴板已被其他应用改写，批量粘贴已停止，保留了新内容。",
+  batch_snapshot_failed: "无法完整备份当前剪贴板，批量粘贴已取消。",
   hotkey_waiting: "请按键…",
   hotkey_not_set: "未设置",
   hotkey_needs_modifier: "快捷键需要包含 Ctrl、Option 或 Command。",
@@ -358,11 +364,15 @@ const en: Record<TranslationKey, string> = {
   favorites_empty_hint_image: "Right-click an image in the history to add it",
   pinned_esc_hint: "Pinned. Press Esc to close",
 
+  paste_dispatch_failed: "The paste shortcut could not be sent. Your history was kept.",
+
   edit_title: "Edit",
   edit_save_and_paste: "Save & Paste",
   edit_save: "Save",
   edit_save_as: "Save as New",
   edit_saved_as: "Saved as a new item",
+  edit_load_failed: "Couldn't load the full text. Showing the preview.",
+  edit_retry: "Retry",
   translate: "Translate",
   translate_title: "Translate",
   translate_source: "Original",
@@ -436,6 +446,8 @@ const en: Record<TranslationKey, string> = {
   wake_hotkey: "Wake Shortcut",
   hotkey_click_hint: "Click the area on the right to record",
   hotkey_recording_esc: "Press the keys. Esc cancels, Delete clears",
+  batch_clipboard_changed: "Another app changed the clipboard. Batch paste stopped and kept the new contents.",
+  batch_snapshot_failed: "The clipboard could not be backed up completely. Batch paste was canceled.",
   hotkey_waiting: "Press keys…",
   hotkey_not_set: "Not set",
   hotkey_needs_modifier: "A shortcut needs Ctrl, Option or Command.",

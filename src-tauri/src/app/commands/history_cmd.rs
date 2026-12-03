@@ -97,7 +97,7 @@ pub fn history_page(
     let mut history = {
         merged_history_page(
             session_items.iter().filter(|item| {
-                content_type.as_deref().map_or(true, |ct| item.content_type == ct)
+                matches_type(item, content_type.as_deref())
             }),
             &db_items,
             (offset - db_offset) as usize,
@@ -143,6 +143,10 @@ pub fn history_page(
     }
 
     Ok(history)
+}
+
+fn matches_type(entry: &ClipboardEntry, filter: Option<&str>) -> bool {
+    filter.map_or(true, |kind| entry.content_type == kind || (kind == "text" && entry.content_type == "rich_text"))
 }
 
 fn sorted_page<T: Clone>(items: &mut Vec<&T>, offset: usize, limit: usize,
@@ -234,28 +238,36 @@ pub fn search_clipboard_history(
     app_data: State<'_, AppDataDir>,
     search_term: String,
     limit: i32,
+    offset: Option<i32>,
+    content_type: Option<String>,
     tag_only: Option<bool>,
     note_only: Option<bool>,
 ) -> AppResult<Vec<ClipboardEntry>> {
     let is_tag_only = tag_only.unwrap_or(false);
     let is_note_only = note_only.unwrap_or(false);
     let data_dir = app_data.0.lock().map(|d| d.clone()).unwrap_or_default();
-    let mut history = state
-        .repo
-        .search(&search_term, limit, is_tag_only, is_note_only)?;
-
+    let offset = offset.unwrap_or(0).max(0);
+    let limit = limit.clamp(0, 1000);
+    let mut ranks = state.repo.search_ranks(&search_term, limit.saturating_add(offset),
+        is_tag_only, is_note_only, content_type.as_deref())?;
     let session_items = session.inner().0.lock().unwrap();
+    let db_ids: HashSet<_> = ranks.iter().map(|(_, id)| *id).collect();
+    let mut local = std::collections::HashMap::new();
     for item in session_items.iter().rev() {
-        if entry_matches_search(item, &search_term, is_tag_only, is_note_only) {
-            if !history.iter().any(|h| h.id == item.id && item.id != 0) {
-                history.push(item.clone());
-            }
+        if !db_ids.contains(&item.id) && matches_type(item, content_type.as_deref())
+            && entry_matches_search(item, &search_term, is_tag_only, is_note_only) && !local.contains_key(&item.id) {
+            ranks.push((item.sort_at, item.id));
+            local.insert(item.id, item);
         }
     }
-
-    history.sort_by(|a, b| b.sort_at.cmp(&a.sort_at).then_with(|| b.id.cmp(&a.id)));
-    if history.len() > limit as usize {
-        history.truncate(limit as usize);
+    ranks.sort_unstable_by(|a, b| b.cmp(a));
+    let page: Vec<_> = ranks.into_iter().skip(offset as usize).take(limit as usize)
+        .map(|(_, id)| (id, local.get(&id).map(|item| (**item).clone()))).collect();
+    drop(session_items);
+    let mut history = Vec::with_capacity(page.len());
+    for (id, local_item) in page {
+        if let Some(item) = local_item { history.push(item); }
+        else if let Some(item) = state.repo.list_entry_by_id(id)? { history.push(item); }
     }
 
     let needle = search_term.trim().to_lowercase();

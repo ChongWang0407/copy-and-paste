@@ -48,6 +48,7 @@ pub fn listen_clipboard(callback: Arc<dyn Fn() + Send + Sync + 'static>) {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(80));
                 let current = crate::infrastructure::macos_api::clipboard::change_count();
+                if crate::CLIPBOARD_MONITOR_PAUSED.load(std::sync::atomic::Ordering::Relaxed) { continue; }
                 if current != last {
                     last = current;
                     notify();

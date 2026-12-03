@@ -1,8 +1,9 @@
 use crate::database::{
     calc_image_hash, calc_image_hash_from_bytes, calc_text_hash,
     has_sensitive_tag, is_text_type, save_image_bytes_to_file_with_extension, save_image_to_file,
-    ENCRYPT_PREFIX,
 };
+#[cfg(test)]
+use crate::database::ENCRYPT_PREFIX;
 use crate::domain::models::ClipboardEntry;
 use crate::infrastructure::encryption;
 use crate::infrastructure::repository::settings_repo::SqliteSettingsRepository;
@@ -145,13 +146,14 @@ pub trait ClipboardRepository {
         offset: i32,
         content_type: Option<&str>,
     ) -> Result<Vec<ClipboardEntry>, String>;
-    fn search(
+    fn search_ranks(
         &self,
         query: &str,
         limit: i32,
         tag_only: bool,
         note_only: bool,
-    ) -> Result<Vec<ClipboardEntry>, String>;
+        content_type: Option<&str>,
+    ) -> Result<Vec<(i64, i64)>, String>;
     fn delete(&self, id: i64, data_dir: Option<&std::path::Path>) -> Result<(), String>;
     fn clear(&self, data_dir: Option<&std::path::Path>) -> Result<(), String>;
     fn get_count(&self) -> Result<i64, String>;
@@ -438,6 +440,26 @@ impl SqliteClipboardRepository {
         })
     }
 
+    fn history_columns(list_preview: bool) -> String {
+        let content = if list_preview {
+            "CASE WHEN content_type IN ('text','rich_text','code','url')
+             AND substr(content,1,5) != 'enc1:' AND substr(content,1,6) NOT IN ('plain:', 'dpapi:')
+             THEN substr(content,1,2001) ELSE content END"
+        } else { "content" };
+        let html = if list_preview { "NULL" } else { "html_content" };
+        format!("SELECT id, content_type, {content}, {html}, source_app, sort_at, preview, is_pinned, tags, use_count, is_external, pinned_order, source_app_path, note, created_at, last_used_at, sort_at
+             FROM clipboard_history")
+    }
+
+    pub fn list_entry_by_id(&self, id: i64) -> Result<Option<ClipboardEntry>, String> {
+        let raw = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(&format!("{} WHERE id=?1", Self::history_columns(true)), [id], Self::parse_raw_history_row)
+                .optional().map_err(|e| e.to_string())?
+        };
+        raw.map(|record| self.decrypt_history_row(record)).transpose()
+    }
+
     fn fetch_history_rows(
         conn: &Connection,
         since_timestamp: Option<i64>,
@@ -445,9 +467,9 @@ impl SqliteClipboardRepository {
         offset: i32,
         content_type: Option<&str>,
         sort_mode: ClipboardSortMode,
+        list_preview: bool,
     ) -> Result<Vec<RawHistoryRow>, String> {
-        let select = "SELECT id, content_type, content, html_content, source_app, sort_at, preview, is_pinned, tags, use_count, is_external, pinned_order, source_app_path, note, created_at, last_used_at, sort_at
-             FROM clipboard_history";
+        let select = Self::history_columns(list_preview);
         let order = sort_mode.order_clause();
 
         let mut mapped_rows = Vec::new();
@@ -506,6 +528,7 @@ impl SqliteClipboardRepository {
         offset: i32,
         content_type: Option<&str>,
         sort_mode: ClipboardSortMode,
+        list_preview: bool,
     ) -> Result<Vec<ClipboardEntry>, String> {
         // A row this device can't decrypt is skipped (and left untouched in the
         // database) instead of failing the whole page. The page is topped up
@@ -525,6 +548,7 @@ impl SqliteClipboardRepository {
                     next_offset,
                     content_type,
                     sort_mode,
+                    list_preview,
                 )?
             };
             let fetched = raw_rows.len();
@@ -1245,7 +1269,7 @@ impl ClipboardRepository for SqliteClipboardRepository {
         offset: i32,
         content_type: Option<&str>,
     ) -> Result<Vec<ClipboardEntry>, String> {
-        self.load_history(None, limit, offset, content_type, ClipboardSortMode::Manual)
+        self.load_history(None, limit, offset, content_type, ClipboardSortMode::Manual, false)
     }
 
     fn get_history_sorted(
@@ -1255,7 +1279,7 @@ impl ClipboardRepository for SqliteClipboardRepository {
         content_type: Option<&str>,
         sort_mode: ClipboardSortMode,
     ) -> Result<Vec<ClipboardEntry>, String> {
-        self.load_history(None, limit, offset, content_type, sort_mode)
+        self.load_history(None, limit, offset, content_type, sort_mode, true)
     }
 
     fn get_history_since(
@@ -1271,326 +1295,104 @@ impl ClipboardRepository for SqliteClipboardRepository {
             offset,
             content_type,
             ClipboardSortMode::Manual,
+            false,
         )
     }
 
-    fn search(
+    fn search_ranks(
         &self,
         query: &str,
         limit: i32,
         tag_only: bool,
         note_only: bool,
-    ) -> Result<Vec<ClipboardEntry>, String> {
+        content_type: Option<&str>,
+    ) -> Result<Vec<(i64, i64)>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
 
         let term = query.trim().to_lowercase();
-        if !note_only && term.is_empty() {
+        if limit <= 0 || (!note_only && term.is_empty()) {
             return Ok(Vec::new());
         }
 
-        #[cfg(feature = "portable")]
-        {
-            // Portable version: Data is NOT encrypted, use conventional SQL LIKE search (fastest)
-            let sql = if tag_only {
-                "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.sort_at, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path, ch.note, ch.created_at, ch.last_used_at, ch.sort_at
-                 FROM clipboard_history ch
-                 WHERE EXISTS (
-                    SELECT 1 FROM entry_tags et
-                    WHERE et.entry_id = ch.id AND et.tag COLLATE NOCASE = ?1
-                 )
-                 ORDER BY ch.sort_at DESC
-                 LIMIT ?2"
-            } else if note_only {
-                if term.is_empty() {
-                    "SELECT id, content_type, content, html_content, source_app, sort_at, preview, is_pinned, tags, use_count, is_external, pinned_order, source_app_path, note, created_at, last_used_at, sort_at
-                     FROM clipboard_history
-                     WHERE TRIM(note) != ''
-                     ORDER BY sort_at DESC
-                     LIMIT ?1"
-                } else {
-                    "SELECT id, content_type, content, html_content, source_app, sort_at, preview, is_pinned, tags, use_count, is_external, pinned_order, source_app_path, note, created_at, last_used_at, sort_at
-                     FROM clipboard_history
-                     WHERE note LIKE '%' || ?1 || '%'
-                     ORDER BY sort_at DESC
-                     LIMIT ?2"
-                }
-            } else {
-                "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.sort_at, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path, ch.note, ch.created_at, ch.last_used_at, ch.sort_at
-                 FROM clipboard_history ch
-                 WHERE (
-                    (ch.content_type IN ('text','code','url','rich_text')
-                     AND (ch.content LIKE '%' || ?1 || '%' OR ch.preview LIKE '%' || ?1 || '%'))
-                    OR (ch.content_type = 'image' AND ch.ocr_text LIKE '%' || ?1 || '%')
-                    OR ch.source_app LIKE '%' || ?1 || '%'
-                    OR ch.note LIKE '%' || ?1 || '%'
-                    OR EXISTS (
-                        SELECT 1 FROM entry_tags et
-                        WHERE et.entry_id = ch.id AND et.tag LIKE '%' || ?1 || '%'
-                    )
-                 )
-                 ORDER BY ch.sort_at DESC
-                 LIMIT ?2"
-            };
-
-            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-
-            let map_row = Self::parse_raw_history_row;
-
-            let rows = if note_only && term.is_empty() {
-                stmt.query_map(params![limit], map_row)
-            } else {
-                stmt.query_map(params![term, limit], map_row)
-            }
-            .map_err(|e| e.to_string())?;
-
-            let mut results = Vec::new();
-            for row in rows {
-                results.push(row.map_err(|e| e.to_string())?);
-            }
-            drop(stmt);
-            drop(conn);
-            Ok(self.decrypt_rows_skipping_unreadable(results))
-        }
-
+        let predicate = if tag_only {
+            "EXISTS (SELECT 1 FROM entry_tags et WHERE et.entry_id=ch.id AND et.tag COLLATE NOCASE = ?1)"
+        } else if note_only && term.is_empty() {
+            "TRIM(ch.note) != ''"
+        } else if note_only {
+            "ch.note LIKE '%' || ?1 || '%'"
+        } else {
+            "((ch.content_type IN ('text','code','url','rich_text') AND
+              (ch.content LIKE '%' || ?1 || '%' OR ch.preview LIKE '%' || ?1 || '%'))
+              OR (ch.content_type='image' AND ch.ocr_text LIKE '%' || ?1 || '%')
+              OR ch.source_app LIKE '%' || ?1 || '%' OR ch.note LIKE '%' || ?1 || '%'
+              OR EXISTS (SELECT 1 FROM entry_tags et WHERE et.entry_id=ch.id AND et.tag LIKE '%' || ?1 || '%'))"
+        };
+        // A portable installation can open a database written by an encrypted build.
+        // Rank plaintext matches in SQLite and decrypt only the exceptional rows.
+        let envelopes = ["ch.content", "ch.preview", "COALESCE(ch.html_content,'')"].map(|field|
+            format!("({field} GLOB 'enc1:*' OR {field} GLOB 'plain:*' OR {field} GLOB 'dpapi:*')")
+        ).join(" OR ");
         #[cfg(not(feature = "portable"))]
-        {
-            let mut results: Vec<ClipboardEntry> = Vec::new();
-            let mut seen: HashSet<i64> = HashSet::new();
-
-            let sensitive_tags_sql = {
-                let tags = crate::database::SENSITIVE_TAGS;
-                let parts: Vec<String> = tags
-                    .iter()
-                    .map(|t| format!("'{}'", t.replace('\'', "''")))
-                    .collect();
-                format!("({})", parts.join(","))
+        let special = {
+            let tags = crate::database::SENSITIVE_TAGS.iter()
+                .map(|tag| format!("'{}'", tag.replace('\'', "''"))).collect::<Vec<_>>().join(",");
+            format!("({envelopes} OR EXISTS (SELECT 1 FROM entry_tags se WHERE se.entry_id=ch.id
+                AND se.tag COLLATE NOCASE IN ({tags})))")
+        };
+        #[cfg(feature = "portable")]
+        let special = format!("({envelopes})");
+        let sql = format!("SELECT ch.sort_at, ch.id
+            FROM clipboard_history ch WHERE (?3 IS NULL OR ch.content_type=?3 OR (?3='text' AND ch.content_type='rich_text'))
+            AND {predicate} AND NOT {special} ORDER BY ch.sort_at DESC, ch.id DESC LIMIT ?2");
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let results = stmt.query_map(params![term, limit, content_type], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        drop(stmt);
+        drop(conn);
+        let mut results = results;
+        // A full plaintext page only needs to compete with more recent encrypted hits.
+        let floor = if results.len() >= limit as usize { results.last().copied() } else { None }
+            .unwrap_or((i64::MIN, i64::MIN));
+        let sql_sensitive = format!(
+            "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.sort_at,
+                    ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order,
+                    ch.source_app_path, ch.note, ch.created_at, ch.last_used_at, ch.sort_at, ch.ocr_text
+             FROM clipboard_history ch WHERE {special}
+               AND (?3 IS NULL OR ch.content_type=?3 OR (?3='text' AND ch.content_type='rich_text'))
+               AND (ch.sort_at, ch.id) >= (?4, ?5) AND (ch.sort_at, ch.id) < (?1, ?2)
+             ORDER BY ch.sort_at DESC, ch.id DESC LIMIT 16"
+        );
+        let mut cursor = (i64::MAX, i64::MAX);
+        let mut sensitive_hits = 0;
+        while sensitive_hits < limit {
+            let batch = {
+                let conn = self.conn.lock().map_err(|e| e.to_string())?;
+                let mut stmt = conn.prepare_cached(&sql_sensitive).map_err(|e| e.to_string())?;
+                let rows = stmt.query_map(params![cursor.0, cursor.1, content_type, floor.0, floor.1],
+                    |row| Ok((Self::parse_raw_history_row(row)?, row.get::<_, Option<String>>(17)?)))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
             };
-
-            // 1) SQL search for non-sensitive (plaintext) entries
-            let sql_non_sensitive = if tag_only {
-                format!(
-                    "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.sort_at, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path, ch.note, ch.created_at, ch.last_used_at, ch.sort_at
-                     FROM clipboard_history ch
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM entry_tags se
-                         WHERE se.entry_id = ch.id
-                           AND se.tag COLLATE NOCASE IN {}
-                     )
-                       AND EXISTS (
-                           SELECT 1 FROM entry_tags et
-                           WHERE et.entry_id = ch.id AND et.tag COLLATE NOCASE = ?1
-                       )
-                     ORDER BY ch.sort_at DESC, ch.id DESC
-                     LIMIT ?2",
-                    sensitive_tags_sql
-                )
-            } else if note_only {
-                if term.is_empty() {
-                    format!(
-                        "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.sort_at, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path, ch.note, ch.created_at, ch.last_used_at, ch.sort_at
-                         FROM clipboard_history ch
-                         WHERE NOT EXISTS (
-                             SELECT 1 FROM entry_tags se
-                             WHERE se.entry_id = ch.id
-                               AND se.tag COLLATE NOCASE IN {}
-                         )
-                           AND TRIM(ch.note) != ''
-                         ORDER BY ch.sort_at DESC, ch.id DESC
-                         LIMIT ?1",
-                        sensitive_tags_sql
-                    )
-                } else {
-                    format!(
-                        "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.sort_at, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path, ch.note, ch.created_at, ch.last_used_at, ch.sort_at
-                         FROM clipboard_history ch
-                         WHERE NOT EXISTS (
-                             SELECT 1 FROM entry_tags se
-                             WHERE se.entry_id = ch.id
-                               AND se.tag COLLATE NOCASE IN {}
-                         )
-                           AND ch.note LIKE '%' || ?1 || '%'
-                         ORDER BY ch.sort_at DESC, ch.id DESC
-                         LIMIT ?2",
-                        sensitive_tags_sql
-                    )
-                }
-            } else {
-                format!(
-                    "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.sort_at, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path, ch.note, ch.created_at, ch.last_used_at, ch.sort_at
-                     FROM clipboard_history ch
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM entry_tags se
-                         WHERE se.entry_id = ch.id
-                           AND se.tag COLLATE NOCASE IN {}
-                     )
-                       AND (
-                         (ch.content_type IN ('text','code','url','rich_text')
-                          AND (ch.content LIKE '%' || ?1 || '%' OR ch.preview LIKE '%' || ?1 || '%'))
-                         OR (ch.content_type = 'image' AND ch.ocr_text LIKE '%' || ?1 || '%')
-                         OR ch.source_app LIKE '%' || ?1 || '%'
-                         OR ch.note LIKE '%' || ?1 || '%'
-                         OR EXISTS (
-                             SELECT 1 FROM entry_tags et
-                             WHERE et.entry_id = ch.id AND et.tag LIKE '%' || ?1 || '%'
-                         )
-                       )
-                     ORDER BY ch.sort_at DESC, ch.id DESC
-                     LIMIT ?2",
-                    sensitive_tags_sql
-                )
-            };
-
-            let mut stmt = conn
-                .prepare(&sql_non_sensitive)
-                .map_err(|e| e.to_string())?;
-            let map_row = Self::parse_raw_history_row;
-
-            let rows = if note_only && term.is_empty() {
-                stmt.query_map(params![limit], map_row)
-            } else {
-                stmt.query_map(params![term, limit], map_row)
-            }
-            .map_err(|e| e.to_string())?;
-
-            let raw_rows = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-            drop(stmt);
-            drop(conn);
-            for entry in self.decrypt_rows_skipping_unreadable(raw_rows) {
-                if seen.insert(entry.id) { results.push(entry); }
-            }
-
-            // 2) Decrypt-scan sensitive or encrypted entries (only if needed)
-            if results.len() < limit as usize {
-                let mut cursor_ts = i64::MAX;
-                let mut cursor_id = i64::MAX;
-                let batch_size = 500;
-                let enc_like = format!("{}%", ENCRYPT_PREFIX);
-                let legacy_like = format!("{}%", encryption::LEGACY_PLAIN_PREFIX);
-                let sql_sensitive = format!(
-                    "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.sort_at, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path, ch.note, ch.created_at, ch.last_used_at, ch.sort_at
-                     FROM clipboard_history ch
-                     WHERE (
-                         EXISTS (
-                             SELECT 1 FROM entry_tags se 
-                             WHERE se.entry_id = ch.id 
-                               AND se.tag COLLATE NOCASE IN {}
-                         )
-                         OR ch.content LIKE ?1 
-                         OR ch.preview LIKE ?1 
-                         OR ch.html_content LIKE ?1
-                         OR ch.content LIKE ?2
-                         OR ch.preview LIKE ?2
-                         OR ch.html_content LIKE ?2
-                     )
-                       AND ((ch.sort_at < ?3) OR (ch.sort_at = ?3 AND ch.id < ?4))
-                     ORDER BY ch.sort_at DESC, ch.id DESC
-                     LIMIT ?5",
-                    sensitive_tags_sql
-                );
-
-                loop {
-                    let mut batch = {
-                        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-                        let mut stmt = conn.prepare(&sql_sensitive).map_err(|e| e.to_string())?;
-                        let rows = stmt
-                            .query_map(
-                                params![enc_like, legacy_like, cursor_ts, cursor_id, batch_size],
-                                |row| {
-                                    let tags_str: String =
-                                        row.get(8).unwrap_or_else(|_| "[]".to_string());
-                                    Ok(ClipboardEntry {
-                                        id: row.get(0)?,
-                                        content_type: row.get(1)?,
-                                        content: row.get(2)?, // Encrypted
-                                        html_content: row.get(3).ok(),
-                                        source_app: row.get(4)?,
-                                        timestamp: row.get(5)?,
-                                        created_at: row
-                                            .get(14)
-                                            .unwrap_or_else(|_| row.get(5).unwrap_or(0)),
-                                        last_used_at: row.get(15).unwrap_or(0),
-                                        sort_at: row
-                                            .get(16)
-                                            .unwrap_or_else(|_| row.get(5).unwrap_or(0)),
-                                        preview: row.get(6)?, // Encrypted
-                                        is_pinned: row.get::<_, i32>(7)? == 1,
-                                        tags: serde_json::from_str(&tags_str).unwrap_or_default(),
-                                        note: row.get::<_, String>(13).unwrap_or_default(),
-                                        ocr_text: None,
-                                        ocr_match: false,
-                                        use_count: row.get(9).unwrap_or(0),
-                                        is_external: row.get::<_, i32>(10)? == 1,
-                                        pinned_order: row.get(11).unwrap_or(0),
-                                        source_app_path: row.get(12).unwrap_or(None),
-                                        file_preview_exists: true,
-                                    })
-                                },
-                            )
-                            .map_err(|e| e.to_string())?;
-
-                        let mut raw_batch = Vec::new();
-                        for row in rows {
-                            raw_batch.push(row.map_err(|e| e.to_string())?);
-                        }
-                        raw_batch
-                    };
-
-                    if batch.is_empty() {
-                        break;
-                    }
-
-                    // Taken before unreadable entries are dropped below.
-                    let batch_cursor = batch.last().map(|last| (last.sort_at, last.id));
-
-                    // Keychain/decryption work can be noticeably slower than the
-                    // SQL read. Do it after releasing the global DB mutex so new
-                    // clipboard captures are not blocked by a long search.
-                    // Entries this device can't decrypt are skipped, not fatal.
-                    batch.retain_mut(|entry| {
-                        let decrypted = (|| -> Result<(), String> {
-                            entry.content = self.maybe_decrypt_text(&entry.content)?;
-                            entry.preview = self.maybe_decrypt_text(&entry.preview)?;
-                            if let Some(html) = entry.html_content.take() {
-                                entry.html_content = Some(self.maybe_decrypt_text(&html)?);
-                            }
-                            Ok(())
-                        })();
-                        if let Err(e) = &decrypted {
-                            eprintln!(">>> [HISTORY] search skipping entry {}: {e}", entry.id);
-                        }
-                        decrypted.is_ok()
-                    });
-
-                    for entry in batch.iter() {
-                        if entry_matches_search(entry, &term, tag_only, note_only)
-                            && seen.insert(entry.id)
-                        {
-                            results.push(entry.clone());
-                            if results.len() >= limit as usize {
-                                break;
-                            }
+            let Some((last, _)) = batch.last() else { break };
+            cursor = (last.sort_at, last.id);
+            // Decrypt outside the DB lock. Keep unreadable originals untouched.
+            for (raw, ocr_text) in batch {
+                let id = raw.id;
+                match self.decrypt_history_row(raw) {
+                    Ok(mut entry) => {
+                        entry.ocr_text = ocr_text;
+                        if entry_matches_search(&entry, &term, tag_only, note_only) {
+                            results.push((entry.sort_at, entry.id));
+                            sensitive_hits += 1;
                         }
                     }
-
-                    if results.len() >= limit as usize {
-                        break;
-                    }
-
-                    if let Some((ts, id)) = batch_cursor {
-                        cursor_ts = ts;
-                        cursor_id = id;
-                    } else {
-                        break;
-                    }
+                    Err(error) => eprintln!(">>> [HISTORY] search skipping entry {id}: {error}"),
                 }
             }
-
-            results.sort_by(|a, b| b.sort_at.cmp(&a.sort_at).then(b.id.cmp(&a.id)));
-            if results.len() > limit as usize {
-                results.truncate(limit as usize);
-            }
-            Ok(results)
         }
+        results.sort_unstable_by(|a, b| b.cmp(a));
+        results.truncate(limit as usize);
+        Ok(results)
     }
 
     fn delete(&self, id: i64, data_dir: Option<&std::path::Path>) -> Result<(), String> {
@@ -1803,6 +1605,41 @@ mod tests {
         assert_eq!(repo.find_text_candidates_with_conn(&conn, "different").unwrap(), Vec::<i64>::new());
     }
 
+    #[test]
+    fn type_filter_finds_image_below_three_hundred_newer_matches() {
+        let repo = search_repository("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<301)
+            INSERT INTO clipboard_history (id, content_type, content, source_app, timestamp, sort_at, preview)
+            SELECT n, CASE WHEN n=1 THEN 'image' ELSE 'text' END, 'example', 'needle', n, n, '' FROM seq;");
+        let found = repo.search("needle", 300, false, false, Some("image")).unwrap();
+        assert_eq!(found.iter().filter(|row| row.content_type == "image").count(), 1);
+    }
+
+    #[test]
+    fn list_reads_bounded_text_but_edit_reads_the_full_original() {
+        let repo = search_repository("INSERT INTO clipboard_history (id,content_type,content,source_app,timestamp,preview)
+            VALUES (1,'text','','test',1,'preview')");
+        let long = "字".repeat(8192);
+        repo.conn.lock().unwrap().execute("UPDATE clipboard_history SET content=?1 WHERE id=1", [&long]).unwrap();
+        let page = repo.get_history_sorted(1, 0, None, ClipboardSortMode::Manual).unwrap();
+        assert_eq!(page[0].content.chars().count(), 2001);
+        assert_eq!(repo.get_entry_by_id(1).unwrap().unwrap().content, long);
+    }
+
+    impl SqliteClipboardRepository {
+        fn search(&self, term: &str, limit: i32, tags: bool, notes: bool, kind: Option<&str>) -> Result<Vec<ClipboardEntry>, String> {
+            self.search_ranks(term, limit, tags, notes, kind)?.into_iter().map(|(_, id)|
+                self.get_entry_by_id(id).and_then(|entry| entry.ok_or_else(|| "missing search result".into()))
+            ).collect()
+        }
+    }
+
+    #[test]
+    fn tagged_image_can_be_found_by_ocr_alone() {
+        let repo = search_repository(r#"INSERT INTO clipboard_history (id,content_type,content,source_app,timestamp,preview,tags,ocr_text)
+            VALUES (17,'image','/example.png','test',3,'','["password"]','printed words')"#);
+        assert_eq!(repo.search_ranks("printed", 1, false, false, Some("image")).unwrap()[0].1, 17);
+    }
+
     fn search_ids(
         repo: &SqliteClipboardRepository,
         query: &str,
@@ -1810,7 +1647,7 @@ mod tests {
         tag_only: bool,
         note_only: bool,
     ) -> Vec<i64> {
-        repo.search(query, limit, tag_only, note_only)
+        repo.search(query, limit, tag_only, note_only, None)
             .expect("search history")
             .into_iter()
             .map(|entry| entry.id)
@@ -1950,7 +1787,7 @@ mod tests {
                 (2, 'text', 'needle', 'App', 90, 90, '', '["project"]', '');
         "#,
         );
-        let results = repo.search("needle", 20, false, false).unwrap();
+        let results = repo.search("needle", 20, false, false, None).unwrap();
         assert_eq!(
             results.iter().map(|entry| entry.id).collect::<Vec<_>>(),
             vec![1, 2]
