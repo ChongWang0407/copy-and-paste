@@ -266,14 +266,12 @@ pub(crate) fn build_thumbnail(path: &str, cache_dir: &Path) -> Result<String, Ap
         .unwrap_or(0);
     let key = thumbnail_cache_key(&canonical, meta.len(), mtime_nanos);
 
-    // Cache hit: reuse without decoding anything.
-    for ext in ["jpg", "png"] {
-        let cached = cache_dir.join(format!("{}.{}", key, ext));
-        if cached.is_file() {
-            return Ok(cached.to_string_lossy().into_owned());
-        }
+    let cached = || ["jpg", "png"].iter()
+        .map(|ext| cache_dir.join(format!("{key}.{ext}")))
+        .find(|path| path.is_file());
+    if let Some(path) = cached() {
+        return Ok(path.to_string_lossy().into_owned());
     }
-
     let (width, height) = open_reader(&canonical)?
         .into_dimensions()
         .map_err(|_| decode_error())?;
@@ -284,6 +282,33 @@ pub(crate) fn build_thumbnail(path: &str, cache_dir: &Path) -> Result<String, Ap
     // decoder below reads only that one): the list plays them on hover only.
     // Every visible row decoding every frame at full size kept the CPU/GPU busy.
 
+    static COLD_DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _slot = COLD_DECODE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(path) = cached() {
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn cp_thumbnail(input: *const std::ffi::c_char, output: *const std::ffi::c_char, side: i32) -> i32;
+        }
+        fs::create_dir_all(cache_dir)?;
+        let temp = cache_dir.join(format!("{key}.{}.{}.tmp", std::process::id(), TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)));
+        let input = CString::new(canonical.as_os_str().as_bytes()).map_err(|_| decode_error())?;
+        let output = CString::new(temp.as_os_str().as_bytes()).map_err(|_| decode_error())?;
+        let format = unsafe { cp_thumbnail(input.as_ptr(), output.as_ptr(), THUMBNAIL_MAX_SIDE as i32) };
+        if format == 1 || format == 2 {
+            let ext = if format == 1 { "jpg" } else { "png" };
+            let path = cache_dir.join(format!("{key}.{ext}"));
+            let result = fs::rename(&temp, &path);
+            if result.is_err() { let _ = fs::remove_file(&temp); }
+            result?;
+            return Ok(path.to_string_lossy().into_owned());
+        }
+        let _ = fs::remove_file(temp);
+    }
     let mut decoder = open_reader(&canonical)?
         .into_decoder()
         .map_err(|_| decode_error())?;

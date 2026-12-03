@@ -14,6 +14,7 @@ fn build_swift_translate() {
     const SOURCE: &str = "swift/Translate.swift";
     println!("cargo:rerun-if-changed={SOURCE}");
 
+    println!("cargo:rerun-if-changed=swift/Maintenance.swift");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
         Ok("aarch64") => "arm64",
@@ -31,7 +32,7 @@ fn build_swift_translate() {
         .args(["-swift-version", "5", "-target", &target, "-module-name", "CPTranslate"])
         .arg("-module-cache-path")
         .arg(out_dir.join("swift-module-cache"))
-        .arg(SOURCE)
+        .args([SOURCE, "swift/Maintenance.swift"])
         .arg("-o")
         .arg(&library)
         .status()

@@ -144,7 +144,6 @@ pub fn init(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
 
     // 7. Window Initialization (Pinned/Focus)
     setup_main_window(app, &settings);
-    crate::app::capsule::create_window(&app_handle);
 
     // 8. Background Services & Monitors
     start_services(app, &settings, app_handle.clone());
