@@ -149,7 +149,7 @@ const BatchPanel = ({
           id: item.id,
           contentType: item.content_type,
           text: isTextEntry(item.content_type)
-            ? await invoke<string>("get_clipboard_content", { id: item.id }).catch(() => item.content)
+            ? await invoke<string>("get_clipboard_content", { id: item.id })
             : "",
         }))
       );
@@ -161,7 +161,8 @@ const BatchPanel = ({
       });
       onClose();
     } catch (error) {
-      onPasteFailed(error);
+      const reason = String(error).split(" ").pop();
+      onPasteFailed(reason === "batch_clipboard_changed" || reason === "batch_snapshot_failed" ? t(reason) : error);
     } finally {
       setPasting(false);
     }

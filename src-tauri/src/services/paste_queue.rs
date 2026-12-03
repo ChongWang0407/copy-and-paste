@@ -126,7 +126,11 @@ async fn paste_next_step_inner(app_handle: tauri::AppHandle) {
                     }
 
                     // 6. Send paste keystroke
-                    crate::services::clipboard_ops::send_paste_keystroke();
+                    if let Err(error) = crate::services::clipboard_ops::send_paste_keystroke(&app_handle) {
+                        crate::error!("Sequential paste failed: {error}");
+                        state.inner().0.lock().unwrap().items.push_front(id);
+                        return;
+                    }
 
                     // Settle time
                     std::thread::sleep(std::time::Duration::from_millis(20));

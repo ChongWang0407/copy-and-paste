@@ -23,6 +23,7 @@ export const usePasteActions = ({ t, pushToast, deleteAfterPaste, moveToTopAfter
       const text = String(error);
       // The backend event opens the permission prompt.
       if (text.includes("accessibility_permission_required")) return;
+      if (text.includes("paste_dispatch_failed")) return pushToast(t("paste_dispatch_failed"));
       if (text.includes("ocr_no_text")) return pushToast(t("ocr_no_text"));
       if (text.includes("file_missing")) return pushToast(t("file_missing"));
       pushToast(t("copy_failed") + text, 3000);

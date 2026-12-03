@@ -6,7 +6,7 @@ use objc2::runtime::ProtocolObject;
 use objc2::ClassType;
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeRTF,
+    NSPasteboard, NSPasteboardItem, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeRTF,
     NSPasteboardTypeRTFD, NSPasteboardTypeString, NSPasteboardWriting,
 };
 #[cfg(target_os = "macos")]
@@ -80,6 +80,36 @@ pub fn is_own_change() -> bool {
 
 }
 
+// Scoped to the asynchronous batch task, including writes after a thread hop.
+tokio::task_local! {
+    pub(crate) static BATCH_OWNER: std::cell::Cell<isize>;
+}
+
+fn check_batch_owner(board: &NSPasteboard) -> Result<(), String> {
+    if BATCH_OWNER.try_with(|expected| expected.get() != board.changeCount()).unwrap_or(false) {
+        Err("batch_clipboard_changed".into())
+    } else { Ok(()) }
+}
+
+pub(crate) fn check_batch_clipboard() -> Result<(), String> {
+    autoreleasepool(|_| check_batch_owner(&NSPasteboard::generalPasteboard()))
+}
+
+fn begin_write(board: &NSPasteboard) -> Result<isize, String> {
+    check_batch_owner(board)?;
+    let count = board.clearContents();
+    let _ = BATCH_OWNER.try_with(|expected| expected.set(count));
+    Ok(count)
+}
+
+/// Finish any costly encoding before taking ownership of the pasteboard.
+fn publish_item(board: &NSPasteboard, item: Retained<NSPasteboardItem>) -> Result<(), String> {
+    let item: Retained<ProtocolObject<dyn NSPasteboardWriting>> = ProtocolObject::from_retained(item);
+    let objects = NSArray::from_retained_slice(&[item]);
+    begin_write(board)?;
+    if board.writeObjects(&objects) { Ok(()) } else { Err("Failed to write clipboard item".into()) }
+}
+
 /// Every item on the pasteboard with all its types as raw data, so it can be
 /// put back exactly (images, rich text and files included).
 pub struct PasteboardSnapshot {
@@ -89,58 +119,93 @@ pub struct PasteboardSnapshot {
 
 /// None when the content is larger than `max_bytes` in total.
 pub fn snapshot_pasteboard(max_bytes: usize) -> Option<PasteboardSnapshot> {
-    #[cfg(target_os = "macos")]
-    return autoreleasepool(|_| {
-        let pb = NSPasteboard::generalPasteboard();
-        let mut total = 0usize;
-        let mut items = Vec::new();
-        if let Some(pasteboard_items) = pb.pasteboardItems() {
-            for item in pasteboard_items.iter() {
-                let mut entries = Vec::new();
-                for pasteboard_type in item.types().iter() {
-                    if let Some(data) = item.dataForType(&pasteboard_type) {
-                        total += data.len();
-                        if total > max_bytes {
-                            return None;
-                        }
-                        entries.push((pasteboard_type.to_string(), data.to_vec()));
-                    }
-                }
-                items.push(entries);
-            }
-        }
-        Some(PasteboardSnapshot { items })
-    });
+    autoreleasepool(|_| snapshot_from(&NSPasteboard::generalPasteboard(), max_bytes))
+}
 
+fn snapshot_from(pb: &NSPasteboard, max_bytes: usize) -> Option<PasteboardSnapshot> {
+    let mut total = 0usize;
+    let mut items = Vec::new();
+    let pasteboard_items = pb.pasteboardItems()?;
+    for item in pasteboard_items.iter() {
+        let mut entries = Vec::new();
+        for pasteboard_type in item.types().iter() {
+            let data = item.dataForType(&pasteboard_type)?;
+            total = total.checked_add(data.len())?;
+            if total > max_bytes { return None; }
+            entries.push((pasteboard_type.to_string(), data.to_vec()));
+        }
+        items.push(entries);
+    }
+    Some(PasteboardSnapshot { items })
 }
 
 /// Put a snapshot back. The write is marked as the app's own, so it is not
 /// recorded as a new copy.
 pub fn restore_pasteboard(snapshot: &PasteboardSnapshot) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    return autoreleasepool(|_| {
-        use objc2_app_kit::NSPasteboardItem;
-        let pb = NSPasteboard::generalPasteboard();
-        // Mark the write as ours before the data goes in: the listener can see
-        // the new change count while large snapshots are still being copied.
-        let count = pb.clearContents();
-        OWN_CHANGE_COUNT.store(count as isize, Ordering::SeqCst);
-        let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
-        for entries in &snapshot.items {
-            let item = NSPasteboardItem::new();
-            for (pasteboard_type, data) in entries {
-                item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(pasteboard_type));
-            }
-            objects.push(ProtocolObject::from_retained(item));
-        }
-        let written = objects.is_empty() || pb.writeObjects(&NSArray::from_retained_slice(&objects));
-        if written {
-            Ok(())
-        } else {
-            Err("Failed to restore the clipboard".to_string())
-        }
-    });
+    autoreleasepool(|_| restore_to(&NSPasteboard::generalPasteboard(), snapshot))
+}
 
+fn restore_to(pb: &NSPasteboard, snapshot: &PasteboardSnapshot) -> Result<(), String> {
+    let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
+    for entries in &snapshot.items {
+        let item = NSPasteboardItem::new();
+        for (pasteboard_type, data) in entries {
+            if !item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(pasteboard_type)) {
+                return Err("Failed to prepare clipboard restoration".into());
+            }
+        }
+        objects.push(ProtocolObject::from_retained(item));
+    }
+    let count = begin_write(pb)?;
+    OWN_CHANGE_COUNT.store(count, Ordering::SeqCst);
+    let written = objects.is_empty() || pb.writeObjects(&NSArray::from_retained_slice(&objects));
+    if written {
+        Ok(())
+    } else {
+        Err("Failed to restore the clipboard".to_string())
+    }
+}
+
+#[cfg(test)]
+mod batch_board_tests {
+    use super::*;
+
+    #[test]
+    fn batch_uses_only_its_own_generation_on_a_private_pasteboard() {
+        autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let text_type = unsafe { NSPasteboardTypeString };
+            let put = |value| assert!(board.setString_forType(&NSString::from_str(value), text_type));
+            let read = || board.stringForType(text_type).map(|s| s.to_string());
+            board.clearContents();
+            let empty = snapshot_from(&board, 0).unwrap();
+            put("original");
+            assert!(snapshot_from(&board, 1).is_none());
+            let original = snapshot_from(&board, 1024).unwrap();
+            BATCH_OWNER.sync_scope(std::cell::Cell::new(board.changeCount()), || {
+                let rich = NSPasteboardItem::new();
+                rich.setString_forType(&NSString::from_str("step one"), text_type);
+                rich.setString_forType(&NSString::from_str("<b>step one</b>"), unsafe { NSPasteboardTypeHTML });
+                publish_item(&board, rich).unwrap();
+                assert_eq!(read().as_deref(), Some("step one"));
+                assert_eq!(board.stringForType(unsafe { NSPasteboardTypeHTML }).unwrap().to_string(), "<b>step one</b>");
+                begin_write(&board).unwrap();
+                put("step two");
+                restore_to(&board, &original).unwrap();
+                assert_eq!(read().as_deref(), Some("original"));
+                begin_write(&board).unwrap();
+                put("step two");
+                board.clearContents(); // Another owner writes even the same text.
+                put("step two");
+                assert!(begin_write(&board).is_err());
+                assert!(restore_to(&board, &original).is_err());
+                assert_eq!(read().as_deref(), Some("step two"));
+            });
+            restore_to(&board, &empty).unwrap();
+            assert!(read().is_none());
+            unsafe { let _: () = objc2::msg_send![&*board, releaseGlobally]; }
+        });
+    }
 }
 
 /// Text that clipboard history apps, the app included, are asked not to record
@@ -306,7 +371,7 @@ pub fn set_clipboard_image(
     return autoreleasepool(|_| {
         use objc2_app_kit::{NSBitmapImageRep, NSPasteboardTypeFileURL, NSPasteboardTypeTIFF};
         let pb = NSPasteboard::generalPasteboard();
-        pb.clearContents();
+        let item = NSPasteboardItem::new();
 
         let original_type = match extension {
             "gif" => "com.compuserve.gif",
@@ -316,7 +381,7 @@ pub fn set_clipboard_image(
             _ => "public.png",
         };
         let ns_type = NSString::from_str(original_type);
-        if !pb.setData_forType(Some(&NSData::with_bytes(original)), &ns_type) {
+        if !item.setData_forType(&NSData::with_bytes(original), &ns_type) {
             return Err("Failed to write image to pasteboard".to_string());
         }
 
@@ -324,22 +389,22 @@ pub fn set_clipboard_image(
         if let Some(png) = png {
             let png_data = NSData::with_bytes(png);
             if original_type != "public.png" {
-                unsafe { pb.setData_forType(Some(&png_data), NSPasteboardTypePNG) };
+                unsafe { item.setData_forType(&png_data, NSPasteboardTypePNG) };
             }
             if let Some(tiff) = NSBitmapImageRep::imageRepWithData(&png_data)
                 .and_then(|rep| rep.TIFFRepresentation())
             {
-                unsafe { pb.setData_forType(Some(&tiff), NSPasteboardTypeTIFF) };
+                unsafe { item.setData_forType(&tiff, NSPasteboardTypeTIFF) };
             }
         }
 
         if let Some(path) = file_path {
             let url = NSURL::fileURLWithPath(&NSString::from_str(path));
             if let Some(url_string) = url.absoluteString() {
-                unsafe { pb.setString_forType(&url_string, NSPasteboardTypeFileURL) };
+                unsafe { item.setString_forType(&url_string, NSPasteboardTypeFileURL) };
             }
         }
-        Ok(())
+        publish_item(&pb, item)
     });
 
 }
@@ -373,8 +438,6 @@ pub fn set_clipboard_files(paths: Vec<String>) -> Result<(), String> {
         }
 
         let pb = NSPasteboard::generalPasteboard();
-        pb.clearContents();
-
         let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
             Vec::with_capacity(paths.len());
         for path in &paths {
@@ -385,6 +448,7 @@ pub fn set_clipboard_files(paths: Vec<String>) -> Result<(), String> {
         }
 
         let ns_array = NSArray::from_retained_slice(&objects);
+        begin_write(&pb)?;
         if pb.writeObjects(&ns_array) {
             Ok(())
         } else {
@@ -411,19 +475,21 @@ pub fn set_clipboard_text_html_rtf_and_image(
     #[cfg(target_os = "macos")]
     return autoreleasepool(|_| {
         let pb = NSPasteboard::generalPasteboard();
-        pb.clearContents();
+        let item = NSPasteboardItem::new();
 
         let ns_text = NSString::from_str(text);
-        unsafe { pb.setString_forType(&ns_text, NSPasteboardTypeString) };
+        if !unsafe { item.setString_forType(&ns_text, NSPasteboardTypeString) } {
+            return Err("Failed to write clipboard text".into());
+        }
 
         if !html.is_empty() {
             let ns_html = NSString::from_str(html);
-            unsafe { pb.setString_forType(&ns_html, NSPasteboardTypeHTML) };
+            unsafe { item.setString_forType(&ns_html, NSPasteboardTypeHTML) };
         }
 
         if let Some(bytes) = rtf_bytes {
             let ns_data = NSData::from_vec(bytes);
-            unsafe { pb.setData_forType(Some(&ns_data), NSPasteboardTypeRTF) };
+            unsafe { item.setData_forType(&ns_data, NSPasteboardTypeRTF) };
         }
 
         // The fallback may be a GIF or JPEG; label it by its real type (it used
@@ -443,13 +509,13 @@ pub fn set_clipboard_text_html_rtf_and_image(
                 ("public.png", None)
             };
             let ns_data = NSData::from_vec(bytes);
-            pb.setData_forType(Some(&ns_data), &NSString::from_str(uti));
+            item.setData_forType(&ns_data, &NSString::from_str(uti));
             if let Some(png) = static_png {
-                unsafe { pb.setData_forType(Some(&NSData::from_vec(png)), NSPasteboardTypePNG) };
+                unsafe { item.setData_forType(&NSData::from_vec(png), NSPasteboardTypePNG) };
             }
         }
 
-        Ok(())
+        publish_item(&pb, item)
     });
 
 }

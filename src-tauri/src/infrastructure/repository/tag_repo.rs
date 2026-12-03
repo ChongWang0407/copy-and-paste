@@ -93,11 +93,15 @@ mod rename_tests {
     }
 
     #[test]
-    fn renaming_a_tag_to_a_sensitive_name_encrypts_its_entries() {
+    fn renaming_a_sensitive_tag_preserves_its_content_in_each_storage_mode() {
         let repo = repo_with_entry("work");
 
         repo.rename("work", "Password").unwrap();
-        assert!(encryption::is_encrypted_value(&stored_content(&repo)));
+        if cfg!(feature = "portable") {
+            assert_eq!(stored_content(&repo), "hunter2");
+        } else {
+            assert!(encryption::is_encrypted_value(&stored_content(&repo)));
+        }
 
         repo.rename("Password", "work").unwrap();
         assert_eq!(stored_content(&repo), "hunter2");
@@ -493,7 +497,11 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(content(1), "secret");
-        assert!(encryption::is_encrypted_value(&content(2)), "still tagged sensitive");
+        if cfg!(feature = "portable") {
+            assert_eq!(content(2), "secret");
+        } else {
+            assert!(encryption::is_encrypted_value(&content(2)), "still tagged sensitive");
+        }
     }
 
     #[test]

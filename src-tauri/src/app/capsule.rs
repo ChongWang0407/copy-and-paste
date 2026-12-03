@@ -176,6 +176,11 @@ const COLLAPSE: Curve = Curve { duration: Duration::from_millis(320), points: [0
 // ---------------------------------------------------------------------------
 
 struct CapsuleState {
+    ready: bool,
+    pending: Option<(CapsulePayload, &'static str, u64)>,
+    requested: u64,
+    worker_running: bool,
+    queued: Option<(CapsulePayload, Option<String>, &'static str, u64)>,
     /// The panel is on screen (growing, shown or shrinking).
     visible: bool,
     /// Shrinking away; a new copy brings it back out.
@@ -191,6 +196,11 @@ struct CapsuleState {
 }
 
 static STATE: Mutex<CapsuleState> = Mutex::new(CapsuleState {
+    ready: false,
+    pending: None,
+    requested: 0,
+    worker_running: false,
+    queued: None,
     visible: false,
     hiding: false,
     hide_gen: 0,
@@ -248,7 +258,7 @@ fn file_name(path: &str) -> String {
         .unwrap_or_else(|| path.trim().to_string())
 }
 
-fn payload_for(app: &AppHandle, entry: &ClipboardEntry) -> CapsulePayload {
+fn payload_for(entry: &ClipboardEntry) -> CapsulePayload {
     let kind = entry.content_type.clone();
     let mut payload = CapsulePayload {
         kind: kind.clone(),
@@ -258,12 +268,7 @@ fn payload_for(app: &AppHandle, entry: &ClipboardEntry) -> CapsulePayload {
     match kind.as_str() {
         "image" => {
             let path = entry.content.trim();
-            if !path.starts_with("data:") && std::path::Path::new(path).is_file() {
-                payload.image_path = crate::app::commands::thumbnail_cmd::thumbnail_dir(app)
-                    .ok()
-                    .and_then(|dir| crate::app::commands::thumbnail_cmd::build_thumbnail(path, &dir).ok())
-                    .or_else(|| Some(path.to_string()));
-            }
+            if !path.starts_with("data:") { payload.image_path = Some(path.to_owned()); }
         }
         "file" | "video" => {
             let paths: Vec<&str> = entry.content.lines().filter(|line| !line.trim().is_empty()).collect();
@@ -271,11 +276,6 @@ fn payload_for(app: &AppHandle, entry: &ClipboardEntry) -> CapsulePayload {
             payload.preview = paths.first().map(|path| file_name(path)).unwrap_or_default();
         }
         _ => payload.preview = first_line_preview(&entry.content),
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(path) = entry.source_app_path.as_deref().filter(|path| !path.is_empty()) {
-        payload.app_icon =
-            crate::infrastructure::macos_api::apps::get_executable_icon(path.to_string()).ok().flatten();
     }
     payload
 }
@@ -304,13 +304,30 @@ pub fn notify_copied(app: &AppHandle, entry: &ClipboardEntry) {
         return;
     }
     let style = normalize_style(&settings.capsule_style.lock().map(|s| s.clone()).unwrap_or_default());
-    // Icon lookup and the image thumbnail can take a moment; the capture
-    // worker shouldn't wait for them.
+    let payload = payload_for(entry);
+    {
+        let mut st = state();
+        st.requested += 1;
+        st.queued = Some((payload, entry.source_app_path.clone(), style, st.requested));
+        if st.worker_running { return; }
+        st.worker_running = true;
+    }
+    // One worker and one pending preview even if many large images arrive together.
     let app = app.clone();
-    let entry = entry.clone();
-    std::thread::spawn(move || {
-        let payload = payload_for(&app, &entry);
-        present(&app, payload, style);
+    std::thread::spawn(move || loop {
+        let (mut payload, source, style, request) = {
+            let mut st = state();
+            let Some(work) = st.queued.take() else { st.worker_running = false; return };
+            work
+        };
+        if let Some(path) = payload.image_path.take().filter(|p| std::path::Path::new(p).is_file()) {
+            payload.image_path = crate::app::commands::thumbnail_cmd::thumbnail_dir(&app).ok()
+                .and_then(|dir| crate::app::commands::thumbnail_cmd::build_thumbnail(&path, &dir).ok());
+        }
+        if let Some(path) = source.filter(|path| !path.is_empty()) {
+            payload.app_icon = crate::infrastructure::macos_api::apps::get_executable_icon(path).ok().flatten();
+        }
+        present(&app, payload, style, request);
     });
 }
 
@@ -333,7 +350,8 @@ pub fn preview_capsule(app_handle: AppHandle, style: Option<String>) {
         app_name: "Copy & Paste".into(),
         ..Default::default()
     };
-    present(&app_handle, payload, style);
+    let request = { let mut st = state(); st.requested += 1; st.requested };
+    present(&app_handle, payload, style, request);
 }
 
 // ---------------------------------------------------------------------------
@@ -356,10 +374,38 @@ fn emit_show(app: &AppHandle, mut payload: CapsulePayload, style: &str, geometry
     let _ = app.emit_to(LABEL, "capsule-show", payload);
 }
 
-fn present(app: &AppHandle, payload: CapsulePayload, style: &'static str) {
-    let Some(win) = window(app) else { return };
+#[tauri::command]
+pub fn capsule_ready(app: AppHandle, window: WebviewWindow) {
+    if window.label() != LABEL { return; }
+    let pending = {
+        let mut st = state();
+        st.ready = true;
+        st.pending.take()
+    };
+    if let Some((payload, style, request)) = pending { present(&app, payload, style, request); }
+}
+
+fn present(app: &AppHandle, payload: CapsulePayload, style: &'static str, request: u64) {
     let handle = app.clone();
-    let _ = win.clone().run_on_main_thread(move || {
+    let _ = app.run_on_main_thread(move || {
+        if state().requested != request { return; }
+        if payload.kind != "sample" && !handle.state::<SettingsState>().capsule_enabled.load(Ordering::Relaxed) { return; }
+        let win = match window(&handle) {
+            Some(win) => win,
+            None => {
+                state().ready = false;
+                create_window(&handle);
+                let Some(win) = window(&handle) else { return };
+                win
+            }
+        };
+        {
+            let mut st = state();
+            if !st.ready {
+                st.pending = Some((payload, style, request));
+                return;
+            }
+        }
         let Some(screen) = native::current_screen() else { return };
         let geometry = geometry_for(style, screen);
 
@@ -483,8 +529,8 @@ tauri_nspanel::tauri_panel! {
 /// Above the menu bar (24) and its status items (25), below menus.
 const CAPSULE_LEVEL: i32 = 26;
 
-/// Created hidden at startup so the first copy has a page ready.
-pub fn create_window(app: &AppHandle) {
+/// The first preview creates a hidden window and waits for its page to subscribe.
+fn create_window(app: &AppHandle) {
     let built = tauri::WebviewWindowBuilder::new(app, LABEL, tauri::WebviewUrl::App("capsule.html".into()))
         .title("Copy & Paste Capsule")
         .inner_size(PILL_SIZE.0, PILL_SIZE.1)

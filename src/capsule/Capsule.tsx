@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { AnimatePresence, motion } from "framer-motion";
 import { Check, CodeXml, File, Files, FileText, Film, Image, Link, Sparkles } from "lucide-react";
 import { applyAccent, mirroredAccent } from "../shared/lib/accent";
@@ -46,7 +46,10 @@ const Capsule = () => {
       setShown(true);
     });
     const hide = listen("capsule-hide", () => setShown(false));
+    let alive = true;
+    void Promise.all([show, hide]).then(() => alive && invoke("capsule_ready")).catch(console.error);
     return () => {
+      alive = false;
       void show.then((off) => off());
       void hide.then((off) => off());
     };

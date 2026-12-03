@@ -189,12 +189,16 @@ public func cp_translate(
     Task.detached {
         switch await LanguageAvailability().status(from: from, to: to) {
         case .installed:
+            #if compiler(>=6.2)
             do {
                 let session = TranslationSession(installedSource: from, target: to)
                 reply.send(.ok, try await translateLines(input, with: session))
             } catch {
                 reply.send(.failed, describe(error))
             }
+            #else
+            fallthrough // Older SDKs vend a session through translationTask.
+            #endif
         case .supported:
             await MainActor.run {
                 guard windowAddress != 0,

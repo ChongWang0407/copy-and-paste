@@ -134,6 +134,12 @@ export const Section = ({
   </section>
 );
 
+// Native shortcut operations must finish in order, including a recorder unmount.
+let recordingQueue = Promise.resolve();
+function queueRecording(action: () => Promise<void>) {
+  recordingQueue = recordingQueue.then(action).catch(console.error);
+}
+
 /** Records a shortcut: click, then press it. Esc cancels, Delete clears. */
 export const HotkeyField = ({
   t,
@@ -144,15 +150,15 @@ export const HotkeyField = ({
   t: Translate;
   value: string;
   label: string;
-  onRecorded: (hotkey: string) => void;
+  onRecorded: (hotkey: string) => Promise<void>;
 }) => {
   const [recording, setRecording] = useState(false);
 
   useEffect(() => {
     if (!recording) return;
-    invoke("set_recording_mode", { enabled: true }).catch(console.error);
+    queueRecording(() => invoke("set_recording_mode", { enabled: true }));
     return () => {
-      invoke("set_recording_mode", { enabled: false }).catch(console.error);
+      queueRecording(() => invoke("set_recording_mode", { enabled: false }));
     };
   }, [recording]);
 
@@ -165,7 +171,7 @@ export const HotkeyField = ({
       return;
     }
     if (event.key === "Backspace" || event.key === "Delete") {
-      onRecorded("");
+      queueRecording(() => onRecorded(""));
       setRecording(false);
       return;
     }
@@ -176,7 +182,8 @@ export const HotkeyField = ({
     if (event.shiftKey) modifiers.push("Shift");
     if (event.altKey) modifiers.push("Alt");
     if (event.metaKey) modifiers.push("Command");
-    onRecorded([...modifiers, key].join("+"));
+    const next = [...modifiers, key].join("+");
+    queueRecording(() => onRecorded(next));
     setRecording(false);
   };
 

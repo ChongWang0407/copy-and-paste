@@ -9,12 +9,13 @@ use crate::global_state::*;
 /// shortcuts step aside so pressing one reaches the recorder.
 #[tauri::command]
 pub fn set_recording_mode(app_handle: AppHandle, enabled: bool) -> Result<(), String> {
-    IS_RECORDING.store(enabled, Ordering::SeqCst);
-    CLIPBOARD_MONITOR_PAUSED.store(enabled, Ordering::Relaxed);
+    if IS_RECORDING.swap(enabled, Ordering::SeqCst) == enabled { return Ok(()); }
     if enabled {
-        let _ = app_handle.global_shortcut().unregister_all();
-        Ok(())
+        app_handle.global_shortcut().unregister_all().map_err(|e| e.to_string())
     } else {
-        crate::app::commands::sync_registered_hotkeys(&app_handle).map_err(|e| e.to_string())
+        let result = crate::app::commands::sync_registered_hotkeys(&app_handle);
+        use tauri::Emitter;
+        let _ = app_handle.emit_to("main", "wake-hotkey-changed", ());
+        result.map_err(|e| e.to_string())
     }
 }

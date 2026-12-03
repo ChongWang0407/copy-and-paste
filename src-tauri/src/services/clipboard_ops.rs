@@ -240,30 +240,13 @@ async fn copy_to_clipboard_inner(
         content.len()
     );
 
-    let mut html_content: Option<String> = None;
-
-    // 0. Resolve full content if ID is provided and content is placeholder/truncated
+    let html_content;
     if id != 0 {
-        if id > 0 {
-            // Fetch from Database
-            if let Ok(Some((full_content, ctype, html))) =
-                state.repo.get_entry_content_with_html(id)
-            {
-                content = full_content;
-                html_content = html;
-                content_type = ctype;
-            }
-        } else {
-            // Fetch from Session
-            let session_items = session.0.lock().unwrap();
-            if let Some(item) = session_items.iter().find(|i| i.id == id) {
-                content = item.content.clone();
-                html_content = item.html_content.clone();
-                content_type = item.content_type.clone();
-            }
-        }
+        (content, content_type, html_content) = entry_full(&app_handle, state, session, id)?;
+    } else {
+        content = with_current_entry_file(&app_handle, &content_type, content);
+        html_content = None;
     }
-    content = with_current_entry_file(&app_handle, &content_type, content);
 
     // 1. Handle Window Visibility and Focus
     if paste {
@@ -343,9 +326,9 @@ fn entry_full(
     state: &DbState,
     session: &SessionHistory,
     id: i64,
-) -> Option<(String, String, Option<String>)> {
+) -> AppResult<(String, String, Option<String>)> {
     let entry = if id > 0 {
-        state.repo.get_entry_content_with_html(id).ok().flatten()
+        state.repo.get_entry_content_with_html(id).map_err(AppError::Database)?
     } else {
         let items = session.0.lock().unwrap();
         items
@@ -353,9 +336,8 @@ fn entry_full(
             .find(|item| item.id == id)
             .map(|item| (item.content.clone(), item.content_type.clone(), item.html_content.clone()))
     };
-    entry.map(|(content, kind, html)| {
-        (with_current_entry_file(app_handle, &kind, content), kind, html)
-    })
+    let (content, kind, html) = entry.ok_or_else(|| AppError::Validation("Item not found".into()))?;
+    Ok((with_current_entry_file(app_handle, &kind, content), kind, html))
 }
 
 async fn paste_plain_string(
@@ -424,8 +406,7 @@ pub async fn paste_entry_as_markdown(
     move_to_top: Option<bool>,
 ) -> AppResult<()> {
     let _paste_guard = PASTE_LOCK.lock().await;
-    let (content, content_type, html) = entry_full(&app_handle, &state, &session, id)
-        .ok_or_else(|| AppError::Validation("Item not found".to_string()))?;
+    let (content, content_type, html) = entry_full(&app_handle, &state, &session, id)?;
     let markdown = crate::services::markdown::entry_to_markdown(&content, &content_type, html.as_deref());
     paste_plain_string(
         &app_handle,
@@ -514,36 +495,45 @@ pub async fn paste_batch(
     let _paste_guard = PASTE_LOCK.lock().await;
     require_paste_permission(&app_handle)?;
 
-    let previous_clipboard = capture_clipboard_snapshot();
+    use crate::infrastructure::macos_api::clipboard::{change_count, check_batch_clipboard, restore_pasteboard, BATCH_OWNER};
+    let original = change_count();
+    let snapshot = capture_clipboard_snapshot().ok_or_else(|| AppError::Validation("batch_snapshot_failed".into()))?;
     let pause = MonitorPause::start();
-    handle_window_focus_for_paste(&app_handle).await?;
+    BATCH_OWNER.scope(std::cell::Cell::new(original), async {
+        check_batch_clipboard()?;
+        let result: AppResult<()> = async {
+            handle_window_focus_for_paste(&app_handle).await?;
 
-    let total = segments.len();
-    for (index, segment) in segments.into_iter().enumerate() {
-        match segment {
-            BatchSegment::Text { text } => {
-                prepare_clipboard_payload(&text, "text", None, false).await?;
+            let total = segments.len();
+            for (index, segment) in segments.into_iter().enumerate() {
+                check_batch_clipboard()?;
+                match segment {
+                    BatchSegment::Text { text } => {
+                        prepare_clipboard_payload(&text, "text", None, false).await?;
+                    }
+                    BatchSegment::Entry { id } => {
+                        let (content, content_type, html) = entry_full(&app_handle, &state, &session, id)?;
+                        prepare_clipboard_payload(&content, &content_type, html.as_deref(), html.is_some())
+                            .await?;
+                    }
+                }
+                ensure_paste_target_frontmost().await;
+                check_batch_clipboard()?;
+                send_paste_keystroke(&app_handle)?;
+                if index + 1 < total {
+                    tokio::time::sleep(std::time::Duration::from_millis(BATCH_STEP_DELAY_MS)).await;
+                }
             }
-            BatchSegment::Entry { id } => {
-                let (content, content_type, html) = entry_full(&app_handle, &state, &session, id)
-                    .ok_or_else(|| AppError::Validation("Item not found".to_string()))?;
-                prepare_clipboard_payload(&content, &content_type, html.as_deref(), html.is_some())
-                    .await?;
-            }
-        }
-        ensure_paste_target_frontmost().await;
-        send_paste_keystroke();
-        if index + 1 < total {
-            tokio::time::sleep(std::time::Duration::from_millis(BATCH_STEP_DELAY_MS)).await;
-        }
-    }
 
-    hide_window_after_paste(&app_handle).await;
-    tokio::time::sleep(std::time::Duration::from_millis(BATCH_RESTORE_DELAY_MS)).await;
-    if let Some(snapshot) = previous_clipboard {
-        crate::infrastructure::macos_api::clipboard::restore_pasteboard(&snapshot)
-            .map_err(AppError::Internal)?;
-    }
+            hide_window_after_paste(&app_handle).await;
+            tokio::time::sleep(std::time::Duration::from_millis(BATCH_RESTORE_DELAY_MS)).await;
+            Ok(())
+        }.await;
+        if BATCH_OWNER.with(|owner| owner.get()) != original {
+            restore_pasteboard(&snapshot)?;
+        }
+        result
+    }).await?;
     drop(pause);
 
     for id in source_ids {
@@ -754,10 +744,8 @@ async fn copy_content_to_system_clipboard(
                 // Store pixel/byte hash in HASH_ALT
                 crate::LAST_APP_SET_HASH_ALT.store(primary_hash, Ordering::SeqCst);
             } else {
-                let mut clipboard = arboard::Clipboard::new().map_err(AppError::from)?;
-                clipboard
-                    .set_text(content.to_string())
-                    .map_err(AppError::from)?;
+                crate::infrastructure::macos_api::clipboard::set_clipboard_text_and_html(content, "")
+                    .map_err(AppError::Internal)?;
             }
         }
         ct if ct == "rich_text" || (paste_with_format && html_content.is_some()) => {
@@ -1007,7 +995,7 @@ async fn perform_paste_action(
 ) -> AppResult<()> {
     ensure_paste_target_frontmost().await;
 
-    send_paste_keystroke();
+    send_paste_keystroke(&app_handle)?;
 
     // Hide after paste if not pinned
     hide_window_after_paste(app_handle).await;
@@ -1030,17 +1018,15 @@ async fn hide_window_after_paste(app_handle: &tauri::AppHandle) {
     }
 }
 
-pub fn send_paste_keystroke() {
+pub fn send_paste_keystroke(app_handle: &tauri::AppHandle) -> AppResult<()> {
     // Focus was already handed off and allowed to settle before the clipboard
     // payload was prepared. Do not schedule another NSPanel resign here: it
     // can race the Command+V event.
-    if !crate::infrastructure::macos_api::permissions::has_accessibility_permission() {
-        println!("[WARN] Accessibility permission missing; open Settings → Privacy → Accessibility");
-        return;
-    }
+    require_paste_permission(app_handle)?;
     if !crate::infrastructure::macos_api::permissions::send_command_v() {
-        println!("[WARN] Native Command+V dispatch failed");
+        return Err(AppError::Internal("paste_dispatch_failed".into()));
     }
+    Ok(())
 }
 
 fn handle_post_paste_actions(
@@ -1057,8 +1043,8 @@ fn handle_post_paste_actions(
                 state
                     .repo
                     .get_entry_by_id(id)
-                    .map(|e| e.is_some_and(|i| i.is_pinned || !i.tags.is_empty()))
-                    .unwrap_or(false)
+                    .map_err(AppError::Database)?
+                    .is_some_and(|i| i.is_pinned || !i.tags.is_empty())
             } else {
                 let session = app_handle.state::<crate::app_state::SessionHistory>();
                 let s = session.0.lock().unwrap();

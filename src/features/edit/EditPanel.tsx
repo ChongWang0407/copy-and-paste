@@ -24,6 +24,8 @@ const EditPanel = ({
   onClose,
 }: EditPanelProps) => {
   const [text, setText] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   useEffect(() => {
     let alive = true;
@@ -33,12 +35,12 @@ const EditPanel = ({
         if (alive) setText(full);
       })
       .catch(() => {
-        if (alive) setText(entry.content);
+        if (alive) setLoadFailed(true);
       });
     return () => {
       alive = false;
     };
-  }, [entry.content, entry.id]);
+  }, [entry.id, loadAttempt]);
 
   const fail = (error: unknown) => pushToast(t("save_failed") + String(error), 3000);
   const save = () => invoke("update_item_content", { id: entry.id, newContent: text ?? "" });
@@ -53,12 +55,27 @@ const EditPanel = ({
       <div className="panel-fill">
         <textarea
           className={`glass-field edit-textarea${entry.content_type === "code" ? " is-code" : ""}`}
-          value={text ?? ""}
+          value={text ?? (loadFailed ? entry.content : "")}
           disabled={text === null}
           spellCheck={false}
           onChange={(event) => setText(event.target.value)}
         />
       </div>
+      {loadFailed && (
+        <div className="panel-actions">
+          <span role="status">{t("edit_load_failed")}</span>
+          <button
+            type="button"
+            className="glass-button"
+            onClick={() => {
+              setLoadFailed(false);
+              setLoadAttempt((attempt) => attempt + 1);
+            }}
+          >
+            {t("edit_retry")}
+          </button>
+        </div>
+      )}
       <div className="panel-actions">
         <button
           type="button"

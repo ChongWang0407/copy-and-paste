@@ -6,7 +6,7 @@ import { entryMatchesType, type TypeFilter } from "../../shared/lib/clipboardTyp
 import { isTauriRuntime } from "../../shared/lib/tauriRuntime";
 
 const PAGE_SIZE = 80;
-const SEARCH_LIMIT = 300;
+const MAX_FETCH = 1000;
 
 const activityAt = (item: ClipboardEntry) => item.sort_at || item.timestamp;
 
@@ -32,67 +32,61 @@ export const useHistory = (search: string, typeFilter: TypeFilter | null, ready:
   const sequenceRef = useRef(0);
   const term = search.trim();
 
-  const fetchFirstPage = useCallback(
-    async (keepLoaded = false) => {
-      if (!isTauriRuntime()) return;
-      const sequence = ++sequenceRef.current;
-      try {
-        if (term) {
-          const found = await invoke<ClipboardEntry[]>("search_clipboard_history", {
-            searchTerm: term,
-            limit: SEARCH_LIMIT,
-          });
-          if (sequence !== sequenceRef.current) return;
-          setItems(found);
-          setHasMore(false);
-          offsetRef.current = found.length;
-        } else {
-          const count = keepLoaded ? Math.max(PAGE_SIZE, offsetRef.current) : PAGE_SIZE;
-          const rows = await invoke<ClipboardEntry[]>("get_clipboard_history", {
-            limit: count + 1,
-            offset: 0,
-            contentType: typeFilter ?? undefined,
-          });
-          if (sequence !== sequenceRef.current) return;
-          const more = rows.length > count;
-          const page = more ? rows.slice(0, count) : rows;
-          setItems(page);
-          setHasMore(more);
-          offsetRef.current = page.length;
-        }
-        setLoaded(true);
-      } catch (error) {
-        console.error("History failed to load", error);
+  const paging = useRef(false);
+  const refreshing = useRef(false);
+  const requestPage = useCallback((offset: number, limit: number) =>
+    invoke<ClipboardEntry[]>(term ? "search_clipboard_history" : "get_clipboard_history", {
+      offset, limit, contentType: typeFilter ?? undefined, ...(term && { searchTerm: term }),
+    }), [term, typeFilter]);
+
+  const fetchFirstPage = useCallback(async (keepLoaded = false) => {
+    if (!isTauriRuntime()) return;
+    const sequence = ++sequenceRef.current;
+    const count = keepLoaded ? Math.max(PAGE_SIZE, offsetRef.current) : PAGE_SIZE;
+    refreshing.current = true;
+    try {
+      const rows: ClipboardEntry[] = [];
+      while (rows.length <= count) {
+        const size = Math.min(MAX_FETCH, count + 1 - rows.length);
+        const batch = await requestPage(rows.length, size);
+        if (sequence !== sequenceRef.current) return;
+        rows.push(...batch);
+        if (batch.length < size) break;
       }
-    },
-    [term, typeFilter]
-  );
+      setHasMore(rows.length > count);
+      const page = rows.slice(0, count);
+      offsetRef.current = page.length;
+      setItems(Array.from(new Map(page.map((item) => [item.id, item])).values()));
+      setLoaded(true);
+    } catch (error) {
+      console.error("History failed to load", error);
+    } finally {
+      if (sequence === sequenceRef.current) refreshing.current = false;
+    }
+  }, [requestPage]);
 
   const loadMore = useCallback(async () => {
-    if (term || loading || !hasMore) return;
+    if (paging.current || refreshing.current || !hasMore) return;
     const sequence = sequenceRef.current;
+    paging.current = true;
     setLoading(true);
     try {
-      const rows = await invoke<ClipboardEntry[]>("get_clipboard_history", {
-        limit: PAGE_SIZE + 1,
-        offset: offsetRef.current,
-        contentType: typeFilter ?? undefined,
-      });
+      const rows = await requestPage(offsetRef.current, PAGE_SIZE + 1);
       if (sequence !== sequenceRef.current) return;
-      const more = rows.length > PAGE_SIZE;
-      const page = more ? rows.slice(0, PAGE_SIZE) : rows;
+      const page = rows.slice(0, PAGE_SIZE);
       offsetRef.current += page.length;
       setItems((prev) => {
         const known = new Set(prev.map((item) => item.id));
         return [...prev, ...page.filter((item) => !known.has(item.id))];
       });
-      setHasMore(more);
+      setHasMore(rows.length > PAGE_SIZE);
     } catch (error) {
       console.error("History failed to load", error);
     } finally {
+      paging.current = false;
       setLoading(false);
     }
-  }, [hasMore, loading, term, typeFilter]);
+  }, [hasMore, requestPage]);
 
   useEffect(() => {
     if (ready) void fetchFirstPage();
@@ -105,22 +99,32 @@ export const useHistory = (search: string, typeFilter: TypeFilter | null, ready:
   const filterRef = useRef(typeFilter);
   filterRef.current = typeFilter;
 
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const subscriptions = [
       listen<ClipboardEntry>("clipboard-updated", ({ payload }) => {
-        if (termRef.current) {
+        if (termRef.current || refreshing.current || paging.current) {
           void fetchRef.current(true);
           return;
         }
-        setItems((prev) => {
-          const rest = prev.filter((item) => item.id !== payload.id);
-          return entryMatchesType(payload.content_type, filterRef.current) ? [payload, ...rest] : rest;
-        });
+        const previous = itemsRef.current;
+        const rest = previous.filter((item) => item.id !== payload.id);
+        if (!entryMatchesType(payload.content_type, filterRef.current)) {
+          if (rest.length !== previous.length) void fetchRef.current(true);
+          return;
+        }
+        const cap = Math.max(PAGE_SIZE, offsetRef.current);
+        const merged = [payload, ...rest].sort(compareEntries);
+        if (merged.length > cap) setHasMore(true);
+        const page = merged.slice(0, cap);
+        itemsRef.current = page;
+        offsetRef.current = page.length;
+        setItems(page);
       }),
-      listen<number>("clipboard-removed", ({ payload }) => {
-        setItems((prev) => prev.filter((item) => item.id !== payload));
-      }),
+      listen<number>("clipboard-removed", () => void fetchRef.current(true)),
       listen("clipboard-changed", () => void fetchRef.current(true)),
       // A searched word may be in an image that has only now been read.
       listen("clipboard-ocr-ready", () => {
@@ -133,8 +137,8 @@ export const useHistory = (search: string, typeFilter: TypeFilter | null, ready:
   }, []);
 
   const visible = useMemo(
-    () => items.filter((item) => entryMatchesType(item.content_type, typeFilter)).sort(compareEntries),
-    [items, typeFilter]
+    () => items.filter((item) => entryMatchesType(item.content_type, typeFilter)).sort(term ? (a, b) => activityAt(b) - activityAt(a) || b.id - a.id : compareEntries),
+    [items, typeFilter, term]
   );
 
   return { items: visible, setItems, hasMore, loading, loaded, loadMore, refetch: fetchFirstPage };
