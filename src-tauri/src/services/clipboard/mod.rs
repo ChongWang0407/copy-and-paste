@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod file_image;
 mod pipeline;
 pub use pipeline::{start_session_file_sweeper, sweep_session_files};
 mod utils;
@@ -27,39 +29,6 @@ const MAX_MACOS_TEXT_BYTES: usize = 8 * 1024 * 1024;
 /// re-encoded on the listener thread and stall later copies.
 const MAX_CAPTURE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CAPTURE_IMAGE_PIXELS: usize = 60_000_000;
-
-
-
-
-
-
-
-
-/// A file the app itself wrote to the temp folder to paste an image.
-
-/// With file capture off, a copy of exactly one image file (Finder/Explorer,
-/// or a chat app's "copy image", which hands over a temp file) is still an
-/// image to record; it used to be dropped entirely. The file's own bytes keep
-/// a GIF animated.
-fn single_image_file(paths: &[String]) -> Option<(Vec<u8>, String)> {
-    let [path] = paths else {
-        return None;
-    };
-    let extension = std::path::Path::new(path)
-        .extension()?
-        .to_str()?
-        .to_ascii_lowercase();
-    if !matches!(extension.as_str(), "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp") {
-        return None;
-    }
-    let size = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?.len();
-    if size == 0 || size > MAX_CAPTURE_IMAGE_BYTES as u64 {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    let extension = crate::database::image_extension_from_magic(&bytes)?.to_string();
-    Some((bytes, extension))
-}
 
 /// Whether `hash` is what the app itself just put on the clipboard (a paste).
 /// It stays true for the whole window, not just the first echo: WPS and Office
@@ -337,10 +306,15 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                 }
 
                 let settings = app.state::<SettingsState>();
-                if settings.capture_files.load(Ordering::Relaxed) {
-                    process_new_entry(&app, ClipboardData::Files(file_paths), None);
-                } else if let Some((bytes, extension)) = single_image_file(&file_paths) {
-                    process_new_entry(&app, ClipboardData::Image { bytes, extension }, None);
+                if let Some(data) = file_image::capture_file_selection(
+                    file_paths, settings.capture_files.load(Ordering::Relaxed),
+                    &objc2_app_kit::NSPasteboard::generalPasteboard(), sequence as isize,
+                ) {
+                    process_new_entry(&app, data, None);
+                } else {
+                    // Some sources publish the URL before the image bytes. Let
+                    // the next pasteboard generation retry the same path.
+                    monitor_state.last_content_hash = 0;
                 }
                 // Whether we captured or skipped, we MUST mark as handled so the file
                 // icon (image) and filename (text) are NOT captured.
