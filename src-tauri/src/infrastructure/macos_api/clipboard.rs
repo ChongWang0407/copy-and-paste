@@ -6,7 +6,7 @@ use objc2::runtime::ProtocolObject;
 use objc2::ClassType;
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeRTF,
+    NSPasteboard, NSPasteboardItem, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeRTF,
     NSPasteboardTypeRTFD, NSPasteboardTypeString, NSPasteboardWriting,
 };
 #[cfg(target_os = "macos")]
@@ -119,7 +119,6 @@ pub fn snapshot_pasteboard(max_bytes: usize) -> Option<PasteboardSnapshot> {
 pub fn restore_pasteboard(snapshot: &PasteboardSnapshot) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     return autoreleasepool(|_| {
-        use objc2_app_kit::NSPasteboardItem;
         let pb = NSPasteboard::generalPasteboard();
         // Mark the write as ours before the data goes in: the listener can see
         // the new change count while large snapshots are still being copied.
@@ -226,41 +225,104 @@ pub fn get_clipboard_image() -> Option<ImageData> {
     None
 }
 
+fn file_urls(board: &NSPasteboard) -> Vec<Retained<NSURL>> {
+    let classes = NSArray::from_slice(&[NSURL::class()]);
+    let objects = unsafe { board.readObjectsForClasses_options(&classes, None) };
+    objects
+        .into_iter()
+        .flat_map(|items| items.to_vec())
+        .filter_map(|object| {
+            let url = object.downcast::<NSURL>().ok()?;
+            url.isFileURL().then_some(url)
+        })
+        .collect()
+}
+
 pub fn get_clipboard_files() -> Option<Vec<String>> {
-    #[cfg(target_os = "macos")]
-    return autoreleasepool(|_| {
-        let pb = NSPasteboard::generalPasteboard();
-        let class_objs = unsafe {
-            let ns_url_class: *const objc2::runtime::AnyClass = NSURL::class();
-            NSArray::from_retained_slice(&[Retained::from_raw(
-                ns_url_class as *mut objc2::runtime::AnyClass,
-            )
-            .unwrap()])
-        };
-        let options = NSDictionary::<NSString, objc2::runtime::AnyObject>::new();
-        let items = unsafe { pb.readObjectsForClasses_options(&class_objs, Some(&options)) };
+    autoreleasepool(|_| {
+        let paths: Vec<_> = file_urls(&NSPasteboard::generalPasteboard())
+            .iter()
+            .filter_map(|url| url.path().map(|p| p.to_string()))
+            .collect();
+        (!paths.is_empty()).then_some(paths)
+    })
+}
 
-        if let Some(urls) = items {
-            let mut paths = Vec::new();
-            for i in 0..urls.count() {
-                let url_any = urls.objectAtIndex(i);
-                let url: Retained<NSURL> = unsafe { Retained::cast_unchecked(url_any) };
-                if url.isFileURL() {
-                    if let Some(path) = url.path() {
-                        paths.push(path.to_string());
-                    }
-                }
-            }
-            if paths.is_empty() {
-                None
-            } else {
-                Some(paths)
-            }
-        } else {
-            None
+/// A chat image may refer to a protected file. Use the access supplied with
+/// its pasteboard URL, or the image explicitly offered by that same item.
+pub(crate) fn copied_file_image(
+    board: &NSPasteboard,
+    sequence: isize,
+    path: &str,
+    read_file: impl FnOnce(&str) -> Option<(Vec<u8>, String)>,
+    max_bytes: usize,
+    max_pixels: usize,
+) -> Option<(Vec<u8>, String)> {
+    autoreleasepool(|_| {
+        if board.changeCount() != sequence {
+            return None;
         }
-    });
+        let items = board.pasteboardItems()?;
+        if items.count() != 1 {
+            return None;
+        }
+        let urls = file_urls(board);
+        let [url] = urls.as_slice() else { return None };
+        if url.path()?.to_string() != path {
+            return None;
+        }
 
+        let scoped = unsafe { url.startAccessingSecurityScopedResource() };
+        if scoped {
+            let contents = read_file(path);
+            unsafe { url.stopAccessingSecurityScopedResource() };
+            if contents.is_some() {
+                return contents.filter(|_| board.changeCount() == sequence);
+            }
+        }
+
+        let item = items.objectAtIndex(0);
+        let result = explicit_file_image(&item, max_bytes, max_pixels)?;
+        (board.changeCount() == sequence).then_some(result)
+    })
+}
+
+fn explicit_file_image(
+    item: &NSPasteboardItem,
+    max_bytes: usize,
+    max_pixels: usize,
+) -> Option<(Vec<u8>, String)> {
+    let types = item.types();
+    for (uti, _) in RAW_IMAGE_TYPES {
+        let kind = NSString::from_str(uti);
+        if !types.containsObject(&kind) {
+            continue;
+        }
+        if let Some(data) = item.dataForType(&kind).filter(|d| d.length() <= max_bytes) {
+            let bytes = data.to_vec();
+            if let Some(ext) = crate::database::image_extension_from_magic(&bytes) {
+                return Some((bytes, ext.to_owned()));
+            }
+        }
+    }
+    // Only an explicitly advertised bitmap, never a generic Finder file icon.
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSPasteboardTypeTIFF};
+    let kind = unsafe { NSPasteboardTypeTIFF };
+    if !types.containsObject(kind) {
+        return None;
+    }
+    let tiff = item.dataForType(kind).filter(|d| d.length() <= max_bytes)?;
+    let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+    let pixels = usize::try_from(rep.pixelsWide())
+        .ok()?
+        .checked_mul(usize::try_from(rep.pixelsHigh()).ok()?)?;
+    if pixels == 0 || pixels > max_pixels {
+        return None;
+    }
+    let png = unsafe {
+        rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }?;
+    (png.length() <= max_bytes).then(|| (png.to_vec(), "png".to_owned()))
 }
 
 pub fn get_clipboard_raw_format(_name: &str) -> Option<Vec<u8>> {

@@ -101,7 +101,7 @@ impl ClipboardPipeline {
 pub struct DiscoveryStage;
 impl PipelineStage for DiscoveryStage {
     fn process(&self, ctx: &mut PipelineContext) {
-        let (content_type, content, html_content) = match &ctx.data {
+        let (content_type, content, html_content) = match &mut ctx.data {
             ClipboardData::Text(t) => (detect_content_type(t), t.clone(), None),
             ClipboardData::RichText { text, html } => {
                 let line_plain = normalize_clipboard_line_endings(text);
@@ -116,7 +116,7 @@ impl PipelineStage for DiscoveryStage {
                 ("rich_text".to_string(), content, Some(html.clone()))
             }
             ClipboardData::Image { bytes, extension } => {
-                ctx.encoded_image = Some((bytes.clone(), extension.clone()));
+                ctx.encoded_image = Some((std::mem::take(bytes), std::mem::take(extension)));
                 ("image".to_string(), String::new(), None)
             }
             ClipboardData::Files(f) => {
@@ -250,6 +250,9 @@ impl PipelineStage for TransformationStage {
             {
                 entry.content = path;
                 entry.is_external = true;
+            } else {
+                ctx.should_stop = true;
+                return;
             }
         } else if entry.content_type == "image" && entry.is_external && !entry.content.starts_with("data:") {
             // If the image was captured as an external file (e.g. from WeChat, QQ, Snipping Tool, or browser temp folder),
